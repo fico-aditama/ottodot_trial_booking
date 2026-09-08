@@ -3,8 +3,9 @@
 -- Design principle: the hard guarantees (no overbooking, no duplicates, one
 -- winner for the last seat) are enforced by the DATABASE, not by application
 -- code that can race. The app layer is a thin caller; correctness lives here.
-
-create extension if not exists "pgcrypto";
+--
+-- gen_random_uuid() is built into PostgreSQL 13+ (and Supabase), so no
+-- extension is required.
 
 -- ---------------------------------------------------------------------------
 -- Core entities (kept deliberately small, per the brief)

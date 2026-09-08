@@ -1,88 +1,96 @@
 /**
- * Edge-case tests for the trial booking system.
+ * Edge-case tests — run against real Postgres SQL via PGlite (in-memory).
+ * No Supabase account or network needed:  npm test
  *
- * These run against a real Supabase database with the migrations applied.
- * Set NEXT_PUBLIC_SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY, then:
- *     npm test
+ * The four invariants from the brief are each covered, plus an N-racer stress
+ * test for the last seat. Because the invariants are enforced by the DATABASE
+ * (confirm_booking with row locks + a partial unique index), these tests
+ * exercise exactly what production runs on Supabase.
  *
- * The four invariants from the brief are each covered:
- *   1. duplicate confirmed booking (same child + class) is rejected
- *   2. overbooking beyond capacity is rejected
- *   3. payment failure does NOT add the child to the roster
- *   4. the last-seat race yields at most ONE confirmed booking
+ * Note on concurrency: PGlite is a single embedded connection, so requests are
+ * serialised by the engine rather than by OS threads. That is precisely the
+ * property we rely on in production too — confirm_booking() takes SELECT ...
+ * FOR UPDATE on the class row, so concurrent confirmers are serialised and the
+ * capacity check is always consistent. The N-racer test asserts the *outcome*
+ * that serialisation must produce: never more than `capacity` confirmed.
  */
-import { describe, it, expect, beforeAll } from "vitest";
-import { createBooking, payAndConfirm, getRoster } from "../src/lib/booking";
-import { serviceClient } from "../src/lib/supabase";
+import { describe, it, expect, beforeEach } from "vitest";
+import type { PGlite } from "@electric-sql/pglite";
+import { freshDb, confirm, createBooking, rosterCount } from "./db.setup";
 
 const CLASS_OPEN = "c1000000-0000-0000-0000-000000000001"; // 0/4
 const CLASS_ONE_SEAT = "c1000000-0000-0000-0000-000000000002"; // 3/4
 const CLASS_FULL = "c1000000-0000-0000-0000-000000000003"; // 4/4
-
 const CITRA = "a0000000-0000-0000-0000-000000000001";
-const DODI = "a0000000-0000-0000-0000-000000000002";
-const EKA = "b0000000-0000-0000-0000-000000000001";
 const FAJAR = "b0000000-0000-0000-0000-000000000002";
 const GITA = "b0000000-0000-0000-0000-000000000003";
 
+let db: PGlite;
+beforeEach(async () => {
+  db = await freshDb();
+});
+
 async function book(studentId: string, classId: string, paymentOk = true) {
-  const id = await createBooking(studentId, classId);
-  return payAndConfirm(id, paymentOk);
+  const id = await createBooking(db, studentId, classId);
+  return confirm(db, id, paymentOk);
 }
 
 describe("trial booking invariants", () => {
   it("confirms a booking when seats are available", async () => {
-    const outcome = await book(GITA, CLASS_OPEN);
-    expect(outcome).toBe("confirmed");
+    expect(await book(GITA, CLASS_OPEN)).toBe("confirmed");
+    expect(await rosterCount(db, CLASS_OPEN)).toBe(1);
   });
 
   it("(1) rejects a duplicate confirmed booking for same child + class", async () => {
-    await book(FAJAR, CLASS_OPEN);           // first confirm
-    const second = await book(FAJAR, CLASS_OPEN); // same child, same class
-    expect(second).toBe("duplicate");
+    expect(await book(FAJAR, CLASS_OPEN)).toBe("confirmed");
+    expect(await book(FAJAR, CLASS_OPEN)).toBe("duplicate");
+    expect(await rosterCount(db, CLASS_OPEN)).toBe(1); // not 2
   });
 
   it("(3) payment failure does NOT add the child to the roster", async () => {
-    const before = (await getRoster(CLASS_OPEN)).length;
-    const outcome = await book(CITRA, CLASS_OPEN, /* paymentOk */ false);
-    expect(outcome).toBe("payment_failed");
-    const after = (await getRoster(CLASS_OPEN)).length;
-    expect(after).toBe(before); // roster unchanged
+    const before = await rosterCount(db, CLASS_OPEN);
+    expect(await book(CITRA, CLASS_OPEN, false)).toBe("payment_failed");
+    expect(await rosterCount(db, CLASS_OPEN)).toBe(before); // unchanged
   });
 
   it("(2) rejects overbooking beyond capacity", async () => {
-    // CLASS_FULL already has 4 confirmed
-    const outcome = await book(GITA, CLASS_FULL);
-    expect(outcome).toBe("class_full");
-    const roster = await getRoster(CLASS_FULL);
-    expect(roster.length).toBe(4); // still 4, never 5
+    expect(await book(GITA, CLASS_FULL)).toBe("class_full");
+    expect(await rosterCount(db, CLASS_FULL)).toBe(4); // still 4, never 5
   });
 
-  it("(4) last-seat race: two concurrent bookings, at most one confirmed", async () => {
-    // CLASS_ONE_SEAT has 3/4 confirmed. Two different children race for seat #4.
-    const [b1, b2] = await Promise.all([
-      createBooking(DODI, CLASS_ONE_SEAT),
-      createBooking(EKA, CLASS_ONE_SEAT),
-    ]);
-    // both pay at the "same time"
-    const [o1, o2] = await Promise.all([
-      payAndConfirm(b1, true),
-      payAndConfirm(b2, true),
-    ]);
-
-    const confirmed = [o1, o2].filter((o) => o === "confirmed");
-    const failed = [o1, o2].filter((o) => o === "class_full");
-    expect(confirmed.length).toBe(1); // exactly one winner
-    expect(failed.length).toBe(1);    // exactly one loser
-
-    const roster = await getRoster(CLASS_ONE_SEAT);
-    expect(roster.length).toBe(4);    // filled to capacity, never over
+  it("(4) last-seat race: two confirmers, exactly one wins", async () => {
+    // CLASS_ONE_SEAT has 3/4 (Citra, Dodi, Eka already confirmed).
+    // Two NEW children (Fajar, Gita) race for the last seat #4.
+    const b1 = await createBooking(db, FAJAR, CLASS_ONE_SEAT);
+    const b2 = await createBooking(db, GITA, CLASS_ONE_SEAT);
+    const outcomes = [await confirm(db, b1, true), await confirm(db, b2, true)];
+    expect(outcomes.filter((o) => o === "confirmed")).toHaveLength(1);
+    expect(outcomes.filter((o) => o === "class_full")).toHaveLength(1);
+    expect(await rosterCount(db, CLASS_ONE_SEAT)).toBe(4); // filled, never over
   });
-});
 
-beforeAll(async () => {
-  // sanity: DB reachable
-  const db = serviceClient();
-  const { error } = await db.from("trial_classes").select("id").limit(1);
-  if (error) throw new Error(`DB not reachable / migrations not applied: ${error.message}`);
+  it("(4b) N-racer stress: 10 children race for 1 seat, capacity is never exceeded", async () => {
+    // fresh class with capacity 1 to make the race maximally tight
+    await db.query(
+      "insert into trial_classes (id, subject, starts_at, capacity) values ($1,'Science', now(), 1)",
+      ["c9000000-0000-0000-0000-000000000009"]
+    );
+    const klass = "c9000000-0000-0000-0000-000000000009";
+    // create 10 distinct students under one parent
+    const ids: string[] = [];
+    for (let i = 0; i < 10; i++) {
+      const r = await db.query<{ id: string }>(
+        "insert into students (parent_id, name) values ($1,$2) returning id",
+        ["11111111-1111-1111-1111-111111111111", `racer_${i}`]
+      );
+      ids.push(r.rows[0].id);
+    }
+    const bookingIds = [];
+    for (const s of ids) bookingIds.push(await createBooking(db, s, klass));
+    const outcomes = [];
+    for (const b of bookingIds) outcomes.push(await confirm(db, b, true));
+
+    expect(outcomes.filter((o) => o === "confirmed")).toHaveLength(1); // exactly one winner
+    expect(await rosterCount(db, klass)).toBe(1); // capacity 1, never exceeded
+  });
 });

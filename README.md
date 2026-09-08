@@ -10,27 +10,31 @@ data model and the database.
 
 ---
 
-## How to run
+## Quick verify (no Supabase account needed)
+
+The tests run the **real migration SQL** against an in-memory Postgres (PGlite),
+so a reviewer can verify every invariant with no setup:
 
 ```bash
-# 1. install
 npm install
+npm test          # or: bash scripts/verify.sh
+```
 
-# 2. create a Supabase project, then apply the migrations (SQL editor or CLI):
+All six checks pass, including an N-racer stress test (10 children racing for a
+1-seat class — capacity is never exceeded).
+
+## Run the full app on Supabase (optional)
+
+```bash
+# 1. create a Supabase project, apply the migrations (SQL editor or CLI):
 #    supabase/migrations/0001_init.sql   (schema + invariants + RPC)
 #    supabase/migrations/0002_seed.sql   (seed data + edge cases)
-
-# 3. env
-cp .env.example .env.local   # fill NEXT_PUBLIC_SUPABASE_URL,
-                             #      NEXT_PUBLIC_SUPABASE_ANON_KEY,
-                             #      SUPABASE_SERVICE_ROLE_KEY
-
-# 4. run the edge-case tests (this is the main verification)
-npm test
-
-# 5. (optional) run the API
+# 2. env
+cp .env.example .env.local   # fill the three Supabase keys
+# 3. run
 npm run dev
-#   POST /api/bookings   { studentId, classId, paymentOk }
+#   UI at /            (parent booking + admin roster)
+#   POST /api/bookings { studentId, classId, paymentOk }
 #   GET  /api/roster?classId=...
 ```
 

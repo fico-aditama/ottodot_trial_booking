@@ -18,6 +18,7 @@
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",
     "typescript": "^5.6.0",
-    "vitest": "^2.1.0"
+    "vitest": "^2.1.0",
+    "@electric-sql/pglite": "^0.2.0"
   }
 }
