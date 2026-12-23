@@ -1,30 +1,43 @@
-# Ottodot Trial Booking (reliability slice)
+# Ottodot Trial Booking
 
 [![CI](https://github.com/fico-aditama/ottodot_trial_booking/actions/workflows/ci.yml/badge.svg)](https://github.com/fico-aditama/ottodot_trial_booking/actions/workflows/ci.yml)
 
-The smallest working slice of a trial-class booking system that stays correct
-under the hard edge cases: duplicates, overbooking, payment failure, and the
-last-seat race. The frontend is intentionally minimal. Correctness lives in the
-data model and the database.
+A small booking app for trial classes with a fixed number of seats. It started
+as a take-home exercise. The focus is on keeping the class roster correct when
+several parents want the last seat, a payment fails, or the same request arrives
+twice.
 
-**Stack:** Next.js (App Router) API routes + Supabase (PostgreSQL).
-**Time spent:** ~3.5 hours (capped at 4) for the original take-home. Later fixes
-are listed under [Update, December 2026](#update-december-2026).
+Built with Next.js, TypeScript and Supabase (PostgreSQL).
 
----
+| Fajar takes the last seat | Gita tries the same class |
+|---|---|
+| ![Booking confirmed, 4 of 4 seats taken](docs/last-seat-confirmed.png) | ![Class is full, the roster is unchanged](docs/class-full.png) |
 
-## Quick verify (no Supabase account needed)
+## Booking rules
 
-The tests run the **real migration SQL** against an in-memory Postgres (PGlite),
-so a reviewer can check the booking rules with no setup (Node 22.12 or newer):
+| Rule | How it is enforced |
+|---|---|
+| A class never has more confirmed children than seats | `confirm_booking()` locks the class row, then counts the seats |
+| Only one child gets the last seat | The same lock makes confirms for one class wait for each other |
+| A child cannot hold two seats in one class | Partial unique index on confirmed bookings |
+| A failed payment never adds a child to the roster | The booking is stored as `payment_failed` |
+| Confirming the same booking twice changes nothing | Only a `pending_payment` booking can be decided |
+
+All of these live in PostgreSQL, in [`supabase/migrations`](supabase/migrations).
+The API routes only check the input and call the database.
+
+## Run the tests
+
+You need Node.js 22.12 or newer. No Supabase account is needed.
 
 ```bash
 npm install
-npm test          # or: bash scripts/verify.sh
+npm test
 ```
 
-PGlite has a single connection, so it cannot run two transactions at the same
-time. The real race test needs a Postgres server and is skipped without one:
+The tests load the real migration files into PGlite, an in-memory Postgres.
+PGlite has one connection, so the concurrent test needs a Postgres server and is
+skipped without one. To run it too:
 
 ```bash
 docker run --rm -d --name trial-pg -e POSTGRES_PASSWORD=postgres -p 55432:5432 postgres:17
@@ -33,119 +46,82 @@ TEST_DATABASE_URL=postgres://postgres:postgres@localhost:55432/postgres npm test
 docker stop trial-pg
 ```
 
-It opens 20 connections and sends 20 confirms together for one seat, 10 rounds.
-Exactly one child must win each round. CI runs it on every push.
+It opens 20 connections and sends 20 confirms together for one seat, 10 times.
+Exactly one child must win each time. CI runs all the tests on every push.
 
-## Run the full app on Supabase (optional)
+## Run the app
 
-```bash
-# 1. create a Supabase project, apply the migrations (SQL editor or CLI):
-#    supabase/migrations/0001_init.sql   (schema + invariants + RPC)
-#    supabase/migrations/0002_seed.sql   (seed data + edge cases)
-#    supabase/migrations/0003_idempotent_confirm.sql   (repeated confirms are safe)
-# 2. env
-cp .env.example .env.local   # fill the three Supabase keys
-# 3. run
-npm run dev
-#   UI at /            (parent booking + admin roster)
-#   POST /api/bookings { studentId, classId, paymentOk }
-#   GET  /api/roster?classId=...
+1. Create a Supabase project and run the three files in `supabase/migrations`,
+   in order, in the SQL editor. `0002_seed.sql` adds the sample classes.
+2. Copy the environment file and fill in your Supabase keys:
+   ```bash
+   cp .env.example .env.local
+   ```
+3. Start the app and open http://localhost:3000:
+   ```bash
+   npm run dev
+   ```
+
+### API
+
+| Request | Result |
+|---|---|
+| `POST /api/bookings` with `{ studentId, classId, paymentOk }` | `201` confirmed, `402` payment failed, `409` class full or duplicate |
+| `GET /api/roster?classId=...` | Confirmed children in the class |
+
+## How the last seat is decided
+
+`confirm_booking()` runs in one transaction. It locks the class row with
+`SELECT ... FOR UPDATE`, counts the confirmed seats, and then confirms or refuses
+the booking. If two parents pay at the same moment, the second call waits for the
+first one to finish and then sees that the class is full.
+
+Checking this in the API code would leave a gap between reading the count and
+saving the booking, where two requests could both see a free seat.
+
+**Trade-offs**
+
+- Confirms for the same class run one at a time. That is fine for a class of
+  four, but would need another look for very large events.
+- The booking logic is in SQL, which is less familiar to some reviewers than
+  TypeScript.
+- Payment happens before the seat is confirmed, so a parent who loses the last
+  seat would need a refund.
+
+## Booking statuses
+
+```mermaid
+stateDiagram-v2
+    [*] --> pending_payment
+    pending_payment --> confirmed: payment ok, seat free
+    pending_payment --> payment_failed: payment failed or class full
+    pending_payment --> cancelled: child already has a seat
 ```
 
----
+Only `confirmed` bookings are on the roster. Trying again after a failure creates
+a new booking.
 
-## What I built
+## Not included
 
-- A **data model** (`parents`, `students`, `trial_classes`, `bookings`,
-  `payment_attempts`) kept deliberately small.
-- The booking flow as a **thin app layer** over a database that enforces every
-  invariant itself.
-- **API routes**: `POST /api/bookings` (book + mock pay + confirm),
-  `GET /api/roster` (admin/teacher view).
-- **Edge-case tests** covering all four required scenarios, plus repeated
-  confirms and a concurrent last-seat race on real Postgres.
-- A **minimal page** with the parent booking form and the class roster.
+- **Real payments.** The payment result is a checkbox, and there are no refunds.
+- **Sign-in and row-level security.** Both are needed before real use. The API
+  currently uses the Supabase service key and accepts any request.
+- **Regular enrolment.** The exercise covered trial classes only.
 
-## Data model & statuses
+In production I would watch how often parents lose the last seat after paying,
+how often duplicates are rejected, and alert if a class ever goes over capacity.
 
-Booking lifecycle:
-`pending_payment → confirmed` (payment ok) ·
-`pending_payment → payment_failed` (payment failed **or** lost the last-seat
-race) · `confirmed → cancelled`.
+## Project history
 
-Only `confirmed` bookings are on the roster.
+The original take-home took about 3.5 hours, with a limit of 4. In December 2026
+I came back to it and made these changes:
 
-Only a `pending_payment` booking can be decided. Calling `confirm_booking()`
-again returns the stored status and changes nothing, so a payment callback that
-arrives twice is safe. Trying again after a failure creates a new booking.
-
-## The last-seat race: approach, why, tradeoffs
-
-**Approach.** Confirmation happens inside one Postgres function,
-`confirm_booking()`, which takes a **row lock on the class**
-(`SELECT ... FOR UPDATE`) before counting confirmed seats. Two callers racing
-for the last seat are therefore **serialised**: the first confirms; the second
-sees the class full and is written as `payment_failed` (`class_full`).
-
-**Why this approach.** The invariant "at most one confirmed booking for the
-last seat" is a *database* invariant. Enforcing it in application code invites
-a check-then-act race between reading the count and inserting. Pushing it into a
-locked transaction closes that gap. A partial
-unique index (`where status = 'confirmed'`) independently blocks a duplicate
-confirmed seat for the same child + class.
-
-**Tradeoffs accepted.**
-- Row-lock serialisation on a hot class trades a little concurrency for
-  correctness — fine at trial-class scale (capacity 4).
-- Confirmation logic lives in SQL, not TypeScript. It's less familiar to some
-  reviewers but removes a whole class of races; I judged that worth it.
-- A lost race records `payment_failed`. In production the mock payment would be
-  a real capture that must be **refunded/voided** on `class_full`; noted in
-  "next steps".
-
-## Which check belongs where
-
-| Concern | Enforced in |
-|---|---|
-| No overbooking | **DB** (locked count in `confirm_booking`) |
-| Last-seat single winner | **DB** (row lock serialises confirmers) |
-| No duplicate confirmed booking | **DB** (partial unique index) |
-| Payment failure → not on roster | **DB** (status set to `payment_failed`) |
-| Input validation (ids present) | API route |
-| Showing status to the parent | UI/API response |
-
-## What I deliberately cut
-
-- Regular enrolment (brief says trial only).
-- Auth/RLS policies (would add before production; service key used for the RPC).
-- Real payment integration — mock succeeded/failed instead.
-- Frontend polish — the brief prioritises backend correctness.
-
-## What I'd monitor after release
-
-- Rate of `class_full` losses vs successful confirms (payment-then-refund cost).
-- Any confirmed count exceeding capacity (should be impossible — alert if seen).
-- Duplicate-confirm rejections (signals a client retry bug).
-
-## What I'd do next with more time
-
-- Refund/void the payment when a confirm loses the last-seat race.
-- Record each payment provider event id, so a repeated callback is also stored
-  only once in `payment_attempts`.
-- Add RLS so parents only see their own children/bookings.
-
-## Update, December 2026
-
-I came back to this repo after the take-home and fixed what I found:
-
-- **Bug:** `confirm_booking()` did not check the booking's current status.
-  Confirming the child in the last seat a second time returned `class_full` and
-  removed that child from the roster. Fixed in `0003_idempotent_confirm.sql`,
-  with tests that fail on the old function.
-- An error while saving the payment attempt was ignored. It now stops the
-  booking before the confirm step.
-- The original last-seat tests ran one call after another, although this README
-  called them concurrent. I corrected the text and added a test that is.
-- Updated Next.js and Vitest to clear the `npm audit` alerts, and added CI.
+- Fixed a bug where confirming the child in the last seat a second time removed
+  that child from the roster ([`0003_idempotent_confirm.sql`](supabase/migrations/0003_idempotent_confirm.sql)).
+- Stopped the booking when saving the payment attempt fails. The error was
+  ignored before.
+- Added a test that is really concurrent. The first version of this README called
+  the last-seat test concurrent, but its calls ran one after another.
+- Updated the dependencies, added CI, and tidied the page and this README.
 
 See [`AI_USAGE.md`](AI_USAGE.md) for how AI tools were used.

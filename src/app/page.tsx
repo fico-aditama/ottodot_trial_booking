@@ -1,12 +1,13 @@
 "use client";
-// Minimal parent + admin UI. The brief says frontend polish isn't important;
-// this exists so the video walkthrough can show the flow end to end.
-import { useState } from "react";
+// Minimal parent form and class roster, using the ids from 0002_seed.sql.
+import { useCallback, useEffect, useState } from "react";
+
+const CAPACITY = 4; // every seeded class has 4 seats
 
 const CLASSES = [
-  { id: "c1000000-0000-0000-0000-000000000001", label: "Science (open, 0/4)" },
-  { id: "c1000000-0000-0000-0000-000000000002", label: "Math (one seat, 3/4)" },
-  { id: "c1000000-0000-0000-0000-000000000003", label: "Science (full, 4/4)" },
+  { id: "c1000000-0000-0000-0000-000000000001", label: "Science, in 2 days" },
+  { id: "c1000000-0000-0000-0000-000000000002", label: "Math, in 3 days" },
+  { id: "c1000000-0000-0000-0000-000000000003", label: "Science, in 4 days" },
 ];
 const STUDENTS = [
   { id: "a0000000-0000-0000-0000-000000000001", label: "Citra" },
@@ -14,67 +15,108 @@ const STUDENTS = [
   { id: "b0000000-0000-0000-0000-000000000003", label: "Gita" },
 ];
 
+const MESSAGES: Record<string, string> = {
+  confirmed: "Booking confirmed.",
+  class_full: "This class is full. The booking was not confirmed.",
+  duplicate: "This child already has a seat in this class.",
+  payment_failed: "Payment failed. The child was not added to the class.",
+};
+
+type Seat = { booking_id: string; student_name: string };
+
 export default function Home() {
-  const [studentId, setStudentId] = useState(STUDENTS[2].id);
+  const [studentId, setStudentId] = useState(STUDENTS[1].id);
   const [classId, setClassId] = useState(CLASSES[1].id);
   const [paymentOk, setPaymentOk] = useState(true);
-  const [result, setResult] = useState<string>("");
-  const [roster, setRoster] = useState<{ student_name: string }[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState({ status: "", text: "" });
+  const [roster, setRoster] = useState<Seat[]>([]);
+  const [rosterError, setRosterError] = useState("");
+
+  const loadRoster = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const r = await fetch(`/api/roster?classId=${classId}`, { signal });
+      const j = await r.json();
+      setRoster(j.roster ?? []);
+      setRosterError(r.ok ? "" : "Could not load the roster.");
+    } catch {
+      if (!signal?.aborted) setRosterError("Could not load the roster.");
+    }
+  }, [classId]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    loadRoster(controller.signal);
+    return () => controller.abort();
+  }, [loadRoster]);
 
   async function book() {
-    setResult("booking…");
-    const r = await fetch("/api/bookings", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ studentId, classId, paymentOk }),
-    });
-    const j = await r.json();
-    setResult(`status: ${j.status ?? j.error} (HTTP ${r.status})`);
-    loadRoster();
-  }
-
-  async function loadRoster() {
-    const r = await fetch(`/api/roster?classId=${classId}`);
-    const j = await r.json();
-    setRoster(j.roster ?? []);
+    setBusy(true);
+    setResult({ status: "", text: "" });
+    try {
+      const r = await fetch("/api/bookings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ studentId, classId, paymentOk }),
+      });
+      const j = await r.json();
+      setResult({ status: j.status ?? "error", text: MESSAGES[j.status] ?? "Booking failed. Please try again." });
+      await loadRoster();
+    } catch {
+      setResult({ status: "error", text: "Booking failed. Please try again." });
+    } finally {
+      setBusy(false);
+    }
   }
 
   return (
-    <main style={{ fontFamily: "system-ui", maxWidth: 560, margin: "40px auto", padding: 16 }}>
-      <h1>Ottodot — Trial Booking</h1>
+    <main>
+      <h1>Ottodot trial booking</h1>
+      <div className="columns">
+        <section>
+          <h2>Book a trial class</h2>
+          <label className="field">
+            Child
+            <select value={studentId} onChange={(e) => setStudentId(e.target.value)}>
+              {STUDENTS.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}
+            </select>
+          </label>
+          <label className="field">
+            Class
+            <select
+              value={classId}
+              disabled={busy}
+              onChange={(e) => {
+                setClassId(e.target.value);
+                setResult({ status: "", text: "" });
+              }}
+            >
+              {CLASSES.map((c) => <option key={c.id} value={c.id}>{c.label}</option>)}
+            </select>
+          </label>
+          <label className="check">
+            <input type="checkbox" checked={paymentOk} onChange={(e) => setPaymentOk(e.target.checked)} />
+            Mock payment succeeds
+          </label>
+          <button onClick={book} disabled={busy}>{busy ? "Booking..." : "Book and pay"}</button>
+          <div role="status">
+            {result.text && <p className={`result ${result.status}`}>{result.text}</p>}
+          </div>
+        </section>
 
-      <section style={{ border: "1px solid #ddd", borderRadius: 8, padding: 16, marginTop: 16 }}>
-        <h2 style={{ fontSize: 16 }}>Parent: book a trial</h2>
-        <label>Child<br />
-          <select value={studentId} onChange={(e) => setStudentId(e.target.value)}>
-            {STUDENTS.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}
-          </select>
-        </label>
-        <br /><br />
-        <label>Class<br />
-          <select value={classId} onChange={(e) => setClassId(e.target.value)}>
-            {CLASSES.map((c) => <option key={c.id} value={c.id}>{c.label}</option>)}
-          </select>
-        </label>
-        <br /><br />
-        <label>
-          <input type="checkbox" checked={paymentOk} onChange={(e) => setPaymentOk(e.target.checked)} />
-          {" "}payment succeeds (uncheck to simulate failure)
-        </label>
-        <br /><br />
-        <button onClick={book}>Book &amp; pay</button>
-        {result && <p><b>{result}</b></p>}
-      </section>
-
-      <section style={{ border: "1px solid #ddd", borderRadius: 8, padding: 16, marginTop: 16 }}>
-        <h2 style={{ fontSize: 16 }}>Admin/teacher: roster</h2>
-        <button onClick={loadRoster}>Refresh roster for selected class</button>
-        <ul>
-          {roster.map((r, i) => <li key={i}>{r.student_name}</li>)}
-          {!roster.length && <li style={{ color: "#888" }}>(no confirmed students)</li>}
-        </ul>
-        <p style={{ color: "#888", fontSize: 13 }}>{roster.length}/4 confirmed</p>
-      </section>
+        <section>
+          <h2>Class roster</h2>
+          {rosterError ? <p className="result">{rosterError}</p> : (
+            <>
+              <p className="count">{roster.length} of {CAPACITY} seats taken</p>
+              <ul className="roster">
+                {roster.map((s) => <li key={s.booking_id}>{s.student_name}</li>)}
+                {!roster.length && <li className="empty">No confirmed children yet</li>}
+              </ul>
+            </>
+          )}
+        </section>
+      </div>
     </main>
   );
 }
