@@ -23,7 +23,8 @@ export async function POST(req: NextRequest) {
     const httpStatus =
       outcome === "confirmed" ? 201 :
       outcome === "duplicate" ? 409 :
-      outcome === "class_full" ? 409 : 402; // payment_failed
+      outcome === "class_full" ? 409 :
+      outcome === "cancelled" ? 409 : 402; // payment_failed
 
     return NextResponse.json({ bookingId, status: outcome }, { status: httpStatus });
   } catch (e) {

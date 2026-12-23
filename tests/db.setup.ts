@@ -1,24 +1,26 @@
 /**
- * In-memory Postgres for tests (PGlite) — so `npm test` runs the REAL SQL
- * invariants (the confirm_booking function, the partial unique index, the row
- * locks) with no Supabase account or network. Reviewers just run `npm test`.
+ * In-memory Postgres for tests (PGlite), so `npm test` runs the real SQL
+ * (the confirm_booking function and the partial unique index) with no Supabase account or network. Reviewers just run `npm test`.
  *
- * The same migration SQL that ships to Supabase is loaded here, so what the
- * tests verify is exactly what production runs.
+ * The same migration files that ship to Supabase are loaded here.
  */
 import { PGlite } from "@electric-sql/pglite";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
+
+/** Every migration file, in order. */
+export function migrations(): string[] {
+  const dir = resolve(__dirname, "../supabase/migrations");
+  return readdirSync(dir).sort().map((f) => readFileSync(resolve(dir, f), "utf8"));
+}
 
 export async function freshDb(): Promise<PGlite> {
   const db = new PGlite(); // ephemeral, in-memory
-  const dir = resolve(__dirname, "../supabase/migrations");
-  db.exec(readFileSync(resolve(dir, "0001_init.sql"), "utf8"));
-  db.exec(readFileSync(resolve(dir, "0002_seed.sql"), "utf8"));
+  for (const sql of migrations()) await db.exec(sql);
   return db;
 }
 
-/** Call confirm_booking via the same code path the app uses. */
+/** Call confirm_booking, the same function the app calls through Supabase RPC. */
 export async function confirm(db: PGlite, bookingId: string, paymentOk: boolean) {
   const r = await db.query<{ confirm_booking: string }>(
     "select confirm_booking($1, $2) as confirm_booking",

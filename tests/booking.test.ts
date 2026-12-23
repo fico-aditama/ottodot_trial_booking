@@ -1,18 +1,10 @@
 /**
- * Edge-case tests — run against real Postgres SQL via PGlite (in-memory).
- * No Supabase account or network needed:  npm test
+ * Edge-case tests against the real migration SQL, in PGlite (in-memory
+ * Postgres). No Supabase account or network needed: npm test
  *
- * The four invariants from the brief are each covered, plus an N-racer stress
- * test for the last seat. Because the invariants are enforced by the DATABASE
- * (confirm_booking with row locks + a partial unique index), these tests
- * exercise exactly what production runs on Supabase.
- *
- * Note on concurrency: PGlite is a single embedded connection, so requests are
- * serialised by the engine rather than by OS threads. That is precisely the
- * property we rely on in production too — confirm_booking() takes SELECT ...
- * FOR UPDATE on the class row, so concurrent confirmers are serialised and the
- * capacity check is always consistent. The N-racer test asserts the *outcome*
- * that serialisation must produce: never more than `capacity` confirmed.
+ * PGlite has one connection, so calls here run one after another. These tests
+ * check the rules and outcomes. The real race, with many connections at the
+ * same time, is in concurrency.test.ts.
  */
 import { describe, it, expect, beforeEach } from "vitest";
 import type { PGlite } from "@electric-sql/pglite";
@@ -58,9 +50,9 @@ describe("trial booking invariants", () => {
     expect(await rosterCount(db, CLASS_FULL)).toBe(4); // still 4, never 5
   });
 
-  it("(4) last-seat race: two confirmers, exactly one wins", async () => {
+  it("(4) last seat: two children try, exactly one is confirmed", async () => {
     // CLASS_ONE_SEAT has 3/4 (Citra, Dodi, Eka already confirmed).
-    // Two NEW children (Fajar, Gita) race for the last seat #4.
+    // Two NEW children (Fajar, Gita) want the last seat #4.
     const b1 = await createBooking(db, FAJAR, CLASS_ONE_SEAT);
     const b2 = await createBooking(db, GITA, CLASS_ONE_SEAT);
     const outcomes = [await confirm(db, b1, true), await confirm(db, b2, true)];
@@ -69,8 +61,8 @@ describe("trial booking invariants", () => {
     expect(await rosterCount(db, CLASS_ONE_SEAT)).toBe(4); // filled, never over
   });
 
-  it("(4b) N-racer stress: 10 children race for 1 seat, capacity is never exceeded", async () => {
-    // fresh class with capacity 1 to make the race maximally tight
+  it("(4b) 10 children, 1 seat: capacity is never exceeded", async () => {
+    // fresh class with capacity 1
     await db.query(
       "insert into trial_classes (id, subject, starts_at, capacity) values ($1,'Science', now(), 1)",
       ["c9000000-0000-0000-0000-000000000009"]
@@ -92,5 +84,27 @@ describe("trial booking invariants", () => {
 
     expect(outcomes.filter((o) => o === "confirmed")).toHaveLength(1); // exactly one winner
     expect(await rosterCount(db, klass)).toBe(1); // capacity 1, never exceeded
+  });
+
+  it("(5) confirming the same booking twice keeps the last seat", async () => {
+    const id = await createBooking(db, FAJAR, CLASS_ONE_SEAT);
+    expect(await confirm(db, id, true)).toBe("confirmed");
+    expect(await confirm(db, id, true)).toBe("confirmed");
+    expect(await rosterCount(db, CLASS_ONE_SEAT)).toBe(4);
+  });
+
+  it("(5b) a late failed payment does not remove a confirmed child", async () => {
+    const id = await createBooking(db, FAJAR, CLASS_ONE_SEAT);
+    expect(await confirm(db, id, true)).toBe("confirmed");
+    expect(await confirm(db, id, false)).toBe("confirmed");
+    expect(await rosterCount(db, CLASS_ONE_SEAT)).toBe(4);
+  });
+
+  it("(5c) a failed booking stays failed; trying again needs a new booking", async () => {
+    const id = await createBooking(db, GITA, CLASS_OPEN);
+    expect(await confirm(db, id, false)).toBe("payment_failed");
+    expect(await confirm(db, id, true)).toBe("payment_failed");
+    expect(await rosterCount(db, CLASS_OPEN)).toBe(0);
+    expect(await book(GITA, CLASS_OPEN)).toBe("confirmed");
   });
 });

@@ -6,9 +6,10 @@ import { serviceClient } from "./supabase";
 
 export type BookingOutcome =
   | "confirmed"       // seat granted
-  | "payment_failed"  // payment failed OR lost the last-seat race
-  | "class_full"      // no seats (also returned as payment_failed booking)
-  | "duplicate";      // child already confirmed in this class
+  | "payment_failed"  // payment failed
+  | "class_full"      // no seat left (the booking is stored as payment_failed)
+  | "duplicate"       // child already confirmed in this class
+  | "cancelled";      // booking was already cancelled before this call
 
 /** Step 1: create a pending booking (before payment). */
 export async function createBooking(studentId: string, classId: string) {
@@ -34,11 +35,12 @@ export async function payAndConfirm(
 ): Promise<BookingOutcome> {
   const db = serviceClient();
 
-  await db.from("payment_attempts").insert({
+  const { error: paymentError } = await db.from("payment_attempts").insert({
     booking_id: bookingId,
     result: paymentOk ? "succeeded" : "failed",
     amount_cents: amountCents,
   });
+  if (paymentError) throw paymentError;
 
   const { data, error } = await db.rpc("confirm_booking", {
     p_booking_id: bookingId,
